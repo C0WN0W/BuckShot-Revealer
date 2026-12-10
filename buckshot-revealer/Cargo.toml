@@ -1,0 +1,14 @@
+[package]
+name = "buckshot-revealer"
+version = "0.2.0"
+edition = "2021"
+description = "BuckShot Revealer: realtime shell-order viewer (TCP in, browser out, zero deps)"
+
+[[bin]]
+name = "buckshot-revealer"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
