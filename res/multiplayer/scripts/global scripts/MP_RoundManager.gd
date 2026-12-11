@@ -67,7 +67,14 @@ func PacketSort(dict : Dictionary):
 		"load shotgun routine":
 			game_state.FreeLookCameraForAllUsers_Disable()
 			if GlobalSteam.STEAM_ID != GlobalSteam.HOST_ID:
-				game_state.MAIN_active_sequence_dict = dict.sequence_dictionary
+				var incoming : Dictionary = dict.sequence_dictionary
+				# a client re-pipes its own packet afterwards; never lose the host copy
+				if not incoming.has("shared_shotgun"):
+					var prev = game_state.MAIN_active_sequence_dict
+					if prev != null and (prev is Dictionary) and prev.has("shared_shotgun"):
+						incoming["shared_shotgun"] = prev["shared_shotgun"]
+				game_state.MAIN_active_sequence_dict = incoming
+				mp_watch_key = ""
 			game_state.MAIN_active_first_turn_socket = dict.first_turn_socket
 			for property in instance_handler.instance_property_array: property.running_fast_revival = false
 			LoadShotgun()
@@ -75,10 +82,16 @@ func PacketSort(dict : Dictionary):
 			game_state.MAIN_active_first_turn_socket = dict.socket_to_pass_turn_to
 			PassTurn(game_state.MAIN_active_first_turn_socket)
 		"end turn":
+			ApplySharedShotgun(dict)
 			MainRoutine_UserEndTurn(dict)
 		"game conclusion":
 			game_state.FreeLookCameraForAllUsers_Disable()
 			GameConclusion(dict)
+		# --- bullets reporter hooks: bookkeeping only, no gameplay side effects ---
+		"interact with item":
+			NoteChamberShell(dict)
+		"shoot user":
+			NoteShotShell(dict)
 
 func _unhandled_input(event):
 	if GlobalVariables.mp_debug_keys_enabled:
@@ -169,7 +182,7 @@ func MainRoutine_LoadShotgun():
 		"packet alias": "load shotgun routine",
 		"sent_from": "host",
 		"packet_id": 8,
-		"sequence_dictionary": game_state.MAIN_active_sequence_dict_send,
+		"sequence_dictionary": SharedSequenceDictForSend(),
 		"first_turn_socket": game_state.MAIN_active_first_turn_socket,
 	}
 	packets.send_p2p_packet(0, packet)
@@ -200,6 +213,7 @@ func UserEndTurn_Packet(from_socket : int = 0, passing_next_turn : bool = false,
 			"shotgun_empty": shotgun_empty,
 			"user_won_game_at_socket": user_has_won_game_at_socket,
 			"sockets_to_begin_item_grabbing_on": game_state.GetSocketsToBeginItemGrabbingOn(),
+			"shared_shotgun": SharedShotgunArray(),
 		}
 		packets.send_p2p_packet(0, packet)
 		packets.PipeData(packet)
@@ -599,7 +613,8 @@ func GetDirection(self_socket, selected_socket):
 
 # ==================== TCP Bullets Reporter ====================
 const TCP_BIND : String = "127.0.0.1"
-const TCP_PORTS : Array = [29002, 29003]
+const TCP_PORTS_HOST : Array = [29002, 29003]
+const TCP_PORTS_CLIENT : Array = [29004, 29005]
 const TCP_MAX_CLIENTS : int = 16
 const TCP_MAX_LINE : int = 65536
 const TCP_READ_CHUNK : int = 4096
@@ -624,7 +639,7 @@ func _process(_delta):
 func StartTcpServer() -> void:
 	if tcp_server.is_listening():
 		return
-	for p in TCP_PORTS:
+	for p in (TCP_PORTS_HOST if IsHost() else TCP_PORTS_CLIENT):
 		var port : int = int(p)
 		var err : int = tcp_server.listen(port, TCP_BIND)
 		if err == OK:
@@ -644,18 +659,128 @@ func StopTcpServer() -> void:
 
 # ------------------------------------------------------------ Get Bullets Array ---
 
-func GetShotgunBits() -> String:
-	if game_state == null:
-		return ""
-	var d = game_state.MAIN_active_sequence_dict
-	if d == null or not (d is Dictionary) or not d.has("sequence_in_shotgun"):
-		return ""
-	var arr = d["sequence_in_shotgun"]
+func BitsFromArray(arr : Array) -> String:
 	var bits : String = ""
 	for s in arr:
 		if String(s) == "live": bits += "1"
 		else: bits += "0"
 	return bits
+
+func GetShotgunBits() -> String:
+	if game_state == null:
+		return ""
+	return BitsFromArray(GetShotgunArray())
+
+# client fallback when the host never sent the real order: the public sequence.
+# It tells you the mix (how many live / blank) but NOT the true firing order.
+func GetVisibleArray() -> Array:
+	if game_state == null:
+		return []
+	var d = game_state.MAIN_active_sequence_dict
+	if d == null or not (d is Dictionary):
+		return []
+	if d.has("sequence_visible"):
+		return d["sequence_visible"]
+	if d.has("sequence"):
+		return d["sequence"]
+	return []
+
+# host reads the real array; client reads the copy the host pushed over a game packet
+func GetShotgunArray() -> Array:
+	if game_state == null:
+		return []
+	var d = game_state.MAIN_active_sequence_dict
+	if d == null or not (d is Dictionary):
+		return []
+	if d.has("sequence_in_shotgun"):
+		return d["sequence_in_shotgun"]
+	if d.has("shared_shotgun"):
+		return d["shared_shotgun"]
+	return []
+
+# ------------------------------------------------------- Current chamber ---
+# The game itself ships "which shell is in the chamber right now" to every client:
+#   - "interact with item" (any item use) carries current_shell_in_chamber
+#   - "shoot user" carries shooter_shell (the one about to fire)
+# So even a client with no real order can report the current shell.
+
+var client_known_shell : String = ""
+var client_known_shell_ms : int = 0
+var last_shot_shell : String = ""
+
+func NoteChamberShell(dict : Dictionary) -> void:
+	if not dict.has("current_shell_in_chamber"):
+		return
+	var s : String = String(dict["current_shell_in_chamber"])
+	if s == "":
+		return
+	client_known_shell = s
+	client_known_shell_ms = int(Time.get_unix_time_from_system() * 1000.0)
+	mp_watch_key = ""   # force a push so the page updates immediately
+
+func NoteShotShell(dict : Dictionary) -> void:
+	if not dict.has("shooter_shell"):
+		return
+	last_shot_shell = String(dict["shooter_shell"])
+	# the shell we knew about just left the chamber, so our cached "current" is stale now
+	if client_known_shell != "":
+		client_known_shell = ""
+		client_known_shell_ms = 0
+		mp_watch_key = ""
+
+# best-known current shell: real order first, then the packet-derived value
+func GetCurrentShell() -> Dictionary:
+	var arr : Array = GetShotgunArray()
+	if not arr.is_empty():
+		return {"shell": String(arr[0]), "src": "order", "age_ms": 0}
+	if client_known_shell != "":
+		var now : int = int(Time.get_unix_time_from_system() * 1000.0)
+		return {"shell": client_known_shell, "src": "packet", "age_ms": now - client_known_shell_ms}
+	return {"shell": "", "src": "", "age_ms": 0}
+
+# ------------------------------------------------------- Shared order sync ---
+# sequence_in_shotgun only exists on the host (it is erased from the dict that
+# gets sent to clients), so a client has nothing to report. We ride along on the
+# existing game packets: host attaches its real array, client stores it under
+# shared_shotgun and then reports from that copy.
+
+func IsHost() -> bool:
+	# not logged in yet / lobby not created: treat as client so we never squat the host port
+	var me : int = int(GlobalSteam.STEAM_ID)
+	var host : int = int(GlobalSteam.HOST_ID)
+	if me == 0 or host == 0:
+		return false
+	return me == host
+
+func SharedShotgunArray() -> Array:
+	if game_state == null:
+		return []
+	var d = game_state.MAIN_active_sequence_dict
+	if d == null or not (d is Dictionary) or not d.has("sequence_in_shotgun"):
+		return []
+	return d["sequence_in_shotgun"].duplicate()
+
+func SharedSequenceDictForSend() -> Dictionary:
+	var out : Dictionary = game_state.MAIN_active_sequence_dict_send.duplicate(true)
+	if IsHost():
+		out["shared_shotgun"] = SharedShotgunArray()
+	else:
+		# client: keep the copy the host already sent, do not wipe it with our own packet
+		var d = game_state.MAIN_active_sequence_dict
+		if d != null and (d is Dictionary) and d.has("shared_shotgun"):
+			out["shared_shotgun"] = d["shared_shotgun"].duplicate()
+	return out
+
+func ApplySharedShotgun(dict : Dictionary) -> void:
+	if not dict.has("shared_shotgun"):
+		return
+	if IsHost():
+		return   # host already has the real array
+	var d = game_state.MAIN_active_sequence_dict
+	if d == null or not (d is Dictionary):
+		return
+	d["shared_shotgun"] = dict["shared_shotgun"].duplicate()
+	mp_watch_key = ""   # force a push on the next frame
 
 func GetMpRoundIndex() -> int:
 	if game_state == null: return -1
@@ -666,37 +791,51 @@ func GetMpSequenceIndex() -> int:
 	return int(game_state.MAIN_active_sequence_index_to_pull)
 
 func TickShellWatch() -> void:
-	var bits : String = GetShotgunBits()
-	if bits == "":
+	var arr : Array = GetShotgunArray()
+	var approx : bool = false
+	if arr.is_empty():
+		# no real order (host is on an older pack, or we are a client that never got it)
+		arr = GetVisibleArray()
+		approx = true
+	var bits : String = BitsFromArray(arr) if not arr.is_empty() else ""
+	var cur : Dictionary = GetCurrentShell()
+	if bits == "" and String(cur["shell"]) == "":
 		return
-	var key : String = bits + "|" + str(GetMpRoundIndex()) + "|" + str(GetMpSequenceIndex())
+	var key : String = bits + "|" + str(GetMpRoundIndex()) + "|" + str(GetMpSequenceIndex()) + "|" + ("1" if approx else "0") + "|" + String(cur["shell"]) + "|" + String(cur["src"])
 	if key == mp_watch_key:
 		return
 	mp_watch_key = key
-	PushShellSequence(bits)
+	PushShellSequence(bits, approx)
 
-func BuildMpPayload(bits : String) -> Dictionary:
+func BuildMpPayload(bits : String, approx : bool = false) -> Dictionary:
 	var live : int = bits.count("1")
+	var cur : Dictionary = GetCurrentShell()
 	return {
 		"type": "shells",
 		"mode": "mp",
+		"role": ("host" if IsHost() else "client"),
+		"approx": approx,
 		"seq": bits,
 		"remaining": bits.length(),
 		"live": live,
 		"blank": bits.length() - live,
+		"current": cur["shell"],
+		"current_src": cur["src"],
+		"current_age_ms": cur["age_ms"],
+		"last_shot": last_shot_shell,
 		"round_index": GetMpRoundIndex(),
 		"sequence_index": GetMpSequenceIndex(),
 		"ts": int(Time.get_unix_time_from_system() * 1000.0),
 	}
 
-func PushShellSequence(bits : String) -> void:
-	var payload : Dictionary = BuildMpPayload(bits)
+func PushShellSequence(bits : String, approx : bool = false) -> void:
+	var payload : Dictionary = BuildMpPayload(bits, approx)
 	tcp_last_payload = payload
 	var sent : int = 0
 	for id in tcp_clients.keys():
 		if SendJson(int(id), payload):
 			sent += 1
-	print("[MP_RoundManager] push %s (round %d) -> %d client(s)" % [bits, GetMpRoundIndex(), sent])
+	print("[MP_RoundManager] push %s%s (round %d) -> %d client(s)" % [bits, " [approx]" if approx else "", GetMpRoundIndex(), sent])
 
 # -------------------------------------------------------------- TCP ---
 
@@ -714,7 +853,7 @@ func PumpTcp() -> void:
 			tcp_next_id += 1
 			tcp_clients[id] = {"peer": peer, "buf": ""}
 			print("[MP_RoundManager] client %d connected from %s:%d" % [id, peer.get_connected_host(), peer.get_connected_port()])
-			SendJson(id, {"type": "hello", "v": 1, "id": id, "port": tcp_port, "mode": "mp"})
+			SendJson(id, {"type": "hello", "v": 1, "id": id, "port": tcp_port, "mode": "mp", "role": ("host" if IsHost() else "client")})
 			if not tcp_last_payload.is_empty():
 				SendJson(id, tcp_last_payload)
 	for id in tcp_clients.keys():
