@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const HISTORY_LIMIT: usize = 200;
-pub const SOURCE_KEYS: [&str; 2] = ["sp", "mp"];
+pub const SOURCE_KEYS: [&str; 3] = ["sp", "mp", "mpc"];
 
-/// sp-SinglePlayer（ShellSpawner）/ mp-MultiPlayer（MP_RoundManager）
+/// sp-SinglePlayer（ShellSpawner）/ mp-MultiPlayer host（MP_RoundManager host）
+/// mpc-MultiPlayer client（弹序由房主通过 game packet 同步过来）
 pub fn source_ports(key: &str) -> &'static [u16] {
     match key {
         "sp" => &[29000, 29001],
         "mp" => &[29002, 29003],
+        "mpc" => &[29004, 29005],
         _ => &[],
     }
 }
@@ -17,6 +19,7 @@ pub fn key_for_port(port: u16) -> &'static str {
     match port {
         29000 | 29001 => "sp",
         29002 | 29003 => "mp",
+        29004 | 29005 => "mpc",
         _ => "raw",
     }
 }
@@ -30,6 +33,14 @@ pub struct Round {
     pub blank: usize,
     pub recv_ms: u128,
     pub game_ts: i64,
+    /// true when the source only had the public mix (sequence_visible), not the real firing order
+    pub approx: bool,
+    /// shell currently in the chamber ("live"/"blank"/"")
+    pub current: String,
+    /// where `current` came from: "order" (real array) or "packet" (game packet)
+    pub current_src: String,
+    pub current_age_ms: i64,
+    pub last_shot: String,
     /// mp only: 
     pub round_index: i64,
     pub sequence_index: i64,
@@ -42,7 +53,7 @@ impl Round {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"src\":\"{}\",\"index\":{},\"seq\":\"{}\",\"live\":{},\"blank\":{},\"count\":{},\"first\":\"{}\",\"recv_ms\":{},\"game_ts\":{},\"round_index\":{},\"sequence_index\":{}}}",
+            "{{\"src\":\"{}\",\"index\":{},\"seq\":\"{}\",\"live\":{},\"blank\":{},\"count\":{},\"first\":\"{}\",\"recv_ms\":{},\"game_ts\":{},\"approx\":{},\"current\":\"{}\",\"current_src\":\"{}\",\"current_age_ms\":{},\"last_shot\":\"{}\",\"round_index\":{},\"sequence_index\":{}}}",
             self.src,
             self.index,
             escape(&self.seq),
@@ -52,6 +63,11 @@ impl Round {
             self.first(),
             self.recv_ms,
             self.game_ts,
+            self.approx,
+            escape(&self.current),
+            escape(&self.current_src),
+            self.current_age_ms,
+            escape(&self.last_shot),
             self.round_index,
             self.sequence_index
         )

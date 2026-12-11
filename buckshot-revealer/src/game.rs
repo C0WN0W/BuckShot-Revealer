@@ -114,6 +114,13 @@ fn handle(line: &str, key: &'static str, shared: &Shared, quiet: bool) {
                     blank,
                     recv_ms: now_ms(),
                     game_ts: json::int_field(line, "ts").unwrap_or(0),
+                    approx: json::str_field(line, "approx")
+                        .map(|v| v.trim() == "true")
+                        .unwrap_or(false),
+                    current: json::str_field(line, "current").unwrap_or_default(),
+                    current_src: json::str_field(line, "current_src").unwrap_or_default(),
+                    current_age_ms: json::int_field(line, "current_age_ms").unwrap_or(0),
+                    last_shot: json::str_field(line, "last_shot").unwrap_or_default(),
                     round_index: json::int_field(line, "round_index").unwrap_or(-1),
                     sequence_index: json::int_field(line, "sequence_index").unwrap_or(-1),
                 },
@@ -152,9 +159,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_ports_cover_both_sources() {
+    fn default_ports_cover_all_sources() {
         let ports = default_ports();
-        assert_eq!(ports, vec![29000, 29001, 29002, 29003]);
+        assert_eq!(ports, vec![29000, 29001, 29002, 29003, 29004, 29005]);
     }
 
     #[test]
@@ -163,6 +170,8 @@ mod tests {
         assert_eq!(key_for_port(29001), "sp");
         assert_eq!(key_for_port(29002), "mp");
         assert_eq!(key_for_port(29003), "mp");
+        assert_eq!(key_for_port(29004), "mpc");
+        assert_eq!(key_for_port(29005), "mpc");
     }
 
     #[test]

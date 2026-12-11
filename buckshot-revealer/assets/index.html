@@ -70,6 +70,16 @@
   li .t { font:12px ui-monospace, monospace; color:var(--dim); text-align:right; }
   .foot { display:flex; justify-content:space-between; gap:10px; font-size:12px; color:var(--dim); }
   .err { color:var(--warn); }
+  .approx { margin:-4px 0 12px; padding:7px 10px; border-radius:8px; font-size:12px;
+            background:rgba(251,191,36,.1); border:1px solid rgba(251,191,36,.3); color:var(--warn); }
+  .cur { display:inline-flex; align-items:center; gap:12px; padding:9px 16px; border-radius:12px;
+         margin:0 0 12px; border:1px solid var(--line); background:#0b0f16;
+         font:700 19px/1 ui-monospace, Consolas, monospace; letter-spacing:1px; }
+  .cur.live { color:#fff; background:linear-gradient(180deg,#ff6b6b,#c62b2b); border-color:#ff9a9a;
+              box-shadow:0 10px 26px -14px rgba(255,80,80,.95); }
+  .cur.blank { color:#c8d2e2; background:linear-gradient(180deg,#1a202b,#121722); }
+  .cur.unknown { color:var(--dim); background:#0b0f16; font-size:14px; }
+  .cur em { font-style:normal; font-size:11px; font-weight:400; opacity:.7; letter-spacing:0; }
   button { background:#0f131b; color:var(--text); border:1px solid var(--line); border-radius:8px;
            padding:5px 10px; font-size:12px; cursor:pointer; }
   button:hover { border-color:#33405a; }
@@ -106,9 +116,14 @@
   var latest = {};   // source key -> latest round
 
   function label(key) {
-    if (key === "mp") return ["MP · Remaining Sequence", "slot 1 = next shot"];
+    if (key === "mp") return ["MP · Host Order", "slot 1 = next shot"];
+    if (key === "mpc") return ["MPC · Client Copy", "synced from host packets"];
     if (key === "sp") return ["SP · Round Sequence", "full round, left to right"];
     return [key, ""];
+  }
+
+  function short(key) {
+    return key === "sp" ? "SP" : key === "mp" ? "MP" : key === "mpc" ? "MPC" : String(key).toUpperCase();
   }
 
   function bitsHtml(seq) {
@@ -139,14 +154,33 @@
   function sourcePanel(src) {
     var names = label(src.key);
     var r = src.latest;
-    var note = src.key === "mp" && r && r.round_index >= 0
+    var note = src.key !== "sp" && r && r.round_index >= 0
       ? "round " + (r.round_index + 1) + " · load " + (r.sequence_index + 1)
       : "";
     var port = src.port ? ":" + src.port : "not listening";
-    return '<section class="panel ' + (src.key === "mp" ? "mp" : "") + '">'
+    var banner = (r && r.approx)
+      ? '<div class="approx">APPROX — host sent no real order, this is only the public mix (live/blank count, order unknown)</div>'
+      : "";
+    var cur = (r && r.current) ? r.current : "";
+    var curHtml = "";
+    if (cur) {
+      var srcText = r.current_src === "order"
+        ? "from real order"
+        : "from game packet · " + ((r.current_age_ms || 0) / 1000).toFixed(1) + "s ago";
+      curHtml = '<div class="cur ' + cur + '">' + (cur === "live" ? "CURRENT · LIVE" : "CURRENT · BLANK")
+              + "<em>" + srcText + "</em></div>";
+    } else if (r && r.last_shot) {
+      curHtml = '<div class="cur unknown">CURRENT · UNKNOWN<em>last shot was '
+              + (r.last_shot === "live" ? "LIVE" : "BLANK") + ", next one not sent by host</em></div>";
+    }
+    var strip = (r && r.seq)
+      ? stripHtml(r.seq)
+      : '<span class="empty">' + (cur ? "full order unknown — current shell only" : "no data on this source yet") + "</span>";
+    return '<section class="panel ' + (src.key !== "sp" ? "mp" : "") + '">'
       + '<div class="phead"><div class="name">' + names[0] + '<em>' + names[1] + '</em></div>'
       + '<div class="sub">' + port + (note ? " · " + note : "") + "</div></div>"
-      + '<div class="strip">' + stripHtml(r ? r.seq : "") + "</div>"
+      + banner + curHtml
+      + '<div class="strip">' + strip + "</div>"
       + '<div class="stats">'
       + '<div class="stat live"><b>' + (r ? r.live : 0) + '</b><span>live</span></div>'
       + '<div class="stat"><b>' + (r ? r.blank : 0) + '</b><span>blank</span></div>'
@@ -167,7 +201,7 @@
       latest[s.key] = s.latest;
       var up = s.link === "up";
       pills += '<span class="pill ' + (up ? "up" : "down") + '"><i></i>'
-             + (s.key === "mp" ? "MP" : "SP") + (up ? " online" : " offline") + "</span>";
+             + short(s.key) + (up ? " online" : " offline") + "</span>";
       panels += sourcePanel(s);
     }
     $("pills").innerHTML = pills;
@@ -185,7 +219,7 @@
     for (var k = 0; k < h.length; k++) {
       var r = h[k];
       rows += "<li>"
-            + '<span class="chip ' + (r.src === "mp" ? "mp" : "") + '">' + (r.src === "mp" ? "MP" : "SP") + "</span>"
+            + '<span class="chip ' + (r.src === "sp" ? "" : "mp") + '">' + short(r.src) + "</span>"
             + '<span class="n">#' + r.index + "</span>"
             + '<span class="bits">' + bitsHtml(r.seq) + "</span>"
             + '<span class="cnt">live ' + r.live + " · blank " + r.blank + "</span>"
